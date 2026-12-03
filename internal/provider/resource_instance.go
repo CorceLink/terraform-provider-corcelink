@@ -58,9 +58,15 @@ type instanceModel struct {
 	MemoryGB       types.Int64  `tfsdk:"memory_gb"`
 	DiskGB         types.Int64  `tfsdk:"disk_gb"`
 	CreatedAt      types.String `tfsdk:"created_at"`
+	Application    types.Object `tfsdk:"application"`
+	AppStatus      types.String `tfsdk:"application_status"`
+	AppAdminURL    types.String `tfsdk:"application_admin_url"`
 }
 
 var pnAttrTypes = map[string]attr.Type{"id": types.StringType, "ip": types.StringType}
+
+// appAttrTypes : application en un clic (API 1.44.0).
+var appAttrTypes = map[string]attr.Type{"id": types.StringType, "domain": types.StringType}
 
 type apiInstance struct {
 	ID        string            `json:"id"`
@@ -93,6 +99,12 @@ type apiInstance struct {
 	Operation   *string `json:"operation"`
 	CreatedAt   string  `json:"created_at"`
 	ResellerRef *string `json:"reseller_ref"`
+	Application *struct {
+		Application string  `json:"application"`
+		Status      string  `json:"status"`
+		Domain      *string `json:"domain"`
+		AdminURL    *string `json:"admin_url"`
+	} `json:"application"`
 }
 
 func (r *instanceResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -146,6 +158,18 @@ func (r *instanceResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 			"memory_gb":    schema.Int64Attribute{Computed: true},
 			"disk_gb":      schema.Int64Attribute{Computed: true},
 			"created_at":   schema.StringAttribute{Computed: true, PlanModifiers: keep},
+			"application": schema.SingleNestedAttribute{Optional: true, PlanModifiers: []planmodifier.Object{objectplanmodifier.RequiresReplace()},
+				MarkdownDescription: "Application en un clic installée au premier démarrage (API 1.44.0) : `docker`, `wordpress`, `lamp`, `lemp`, `nodejs`, `coolify`, `n8n`, " +
+					"`uptime-kuma`, `forgejo` ou `wireguard` (catalogue : `corcelink catalog applications list`). L'image doit être l'une de ses bases (Debian 13, Ubuntu LTS). " +
+					"Les identifiants générés se lisent une seule fois depuis l'espace client. Changer d'application remplace l'instance.",
+				Attributes: map[string]schema.Attribute{
+					"id": schema.StringAttribute{Required: true, MarkdownDescription: "Identifiant du catalogue (`wordpress`…)."},
+					"domain": schema.StringAttribute{Optional: true,
+						MarkdownDescription: "Nom de domaine de l'application. Si sa zone est chez CorceLink, enregistrements A et AAAA posés et certificat HTTPS demandé."},
+				}},
+			"application_status": schema.StringAttribute{Computed: true,
+				MarkdownDescription: "`pending`, `installing`, `ready` ou `failed` à la dernière lecture ; vide sans application. L'installation continue après `terraform apply`."},
+			"application_admin_url": schema.StringAttribute{Computed: true, MarkdownDescription: "Adresse d'administration de l'application, une fois prête."},
 		},
 	}
 }
@@ -209,6 +233,24 @@ func (m *instanceModel) fill(ctx context.Context, i *apiInstance) {
 	m.MemoryGB = types.Int64Value(i.MemoryGB)
 	m.DiskGB = types.Int64Value(i.DiskGB)
 	m.CreatedAt = types.StringValue(i.CreatedAt)
+	m.AppStatus, m.AppAdminURL = types.StringValue(""), types.StringValue("")
+	if a := i.Application; a != nil {
+		m.AppStatus = types.StringValue(a.Status)
+		if a.AdminURL != nil {
+			m.AppAdminURL = types.StringValue(*a.AdminURL)
+		}
+		if m.Application.IsNull() || m.Application.IsUnknown() {
+			// Import : l'application lue
+			dom := types.StringNull()
+			if a.Domain != nil && *a.Domain != "" {
+				dom = types.StringValue(*a.Domain)
+			}
+			m.Application = types.ObjectValueMust(appAttrTypes, map[string]attr.Value{"id": types.StringValue(a.Application), "domain": dom})
+		}
+	}
+	if m.Application.IsUnknown() {
+		m.Application = types.ObjectNull(appAttrTypes)
+	}
 	if i.ResellerRef != nil && *i.ResellerRef != "" {
 		m.ResellerRef = types.StringValue(*i.ResellerRef)
 	} else {
@@ -281,6 +323,14 @@ func (r *instanceResource) Create(ctx context.Context, req resource.CreateReques
 	}
 	if !plan.UserData.IsNull() && !plan.UserData.IsUnknown() {
 		in["user_data"] = plan.UserData.ValueString()
+	}
+	if !plan.Application.IsNull() && !plan.Application.IsUnknown() {
+		at := plan.Application.Attributes()
+		app := map[string]any{"id": at["id"].(types.String).ValueString()}
+		if d, ok := at["domain"].(types.String); ok && !d.IsNull() && !d.IsUnknown() && d.ValueString() != "" {
+			app["domain"] = d.ValueString()
+		}
+		in["application"] = app
 	}
 	if !plan.ResellerRef.IsNull() && !plan.ResellerRef.IsUnknown() {
 		in["reseller_ref"] = plan.ResellerRef.ValueString()

@@ -38,6 +38,7 @@ resource "corcelink_cloud_instance" "web" {
 - `auto_backup` (facultatif, `false` par défaut) : sauvegarde automatique, un snapshot chaque nuit, les 7 derniers gardés, au prix des snapshots. Modifiable en place.
 - `interruptible` (facultatif, `false` par défaut) : moins 60 % (familles e1, g1, b1, c1, m1) ; l'instance peut être arrêtée avec un préavis de 2 minutes quand la place manque. Le changer remplace l'instance.
 - `user_data` (facultatif, sensible) : script cloud-init du premier démarrage, 16 Ko au plus. Jamais relu.
+- `application` (facultatif) : application en un clic installée au premier démarrage, `{ id = "wordpress", domain = "blog.rubinelle-formation.fr" }`. Identifiants : `docker`, `wordpress`, `lamp`, `lemp`, `nodejs`, `coolify`, `n8n`, `uptime-kuma`, `forgejo`, `wireguard` (catalogue et ressources minimales : `corcelink catalog applications list`). `image` doit être l'une de ses bases (Debian 13, Ubuntu 24.04 ou 26.04). `domain` facultatif : si sa zone est chez CorceLink, enregistrements A et AAAA posés et certificat HTTPS demandé. Les identifiants générés se lisent une seule fois depuis l'espace client. La changer remplace l'instance.
 - `reseller_ref` (compte revendeur seulement, obligatoire pour lui) : votre référence de l'instance, 1 à 64 caractères (lettres, chiffres et `. _ : -`, sans espace ni `@`), jamais le nom ni l'adresse de votre client. Modifiable en place.
 
 ## Attributs
@@ -46,6 +47,8 @@ resource "corcelink_cloud_instance" "web" {
 - `status` (`creating`, `running`, `stopped`, `suspended`, `deleting`, `error`), `zone`, `user` (utilisateur SSH du système).
 - `ipv4_addresses`, `ipv6_address`, `ipv6_prefix` (le /64 de l'instance), `private_ip`.
 - `vcpu`, `memory_gb`, `disk_gb`, `created_at`.
+- `application_status` : `pending`, `installing`, `ready` ou `failed` à la dernière lecture, vide sans application. L'installation se poursuit après `terraform apply` (quelques minutes) : `terraform refresh` relit son état.
+- `application_admin_url` : adresse d'administration de l'application, une fois prête.
 
 ## Destruction
 

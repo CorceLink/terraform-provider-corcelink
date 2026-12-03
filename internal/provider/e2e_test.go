@@ -10,6 +10,7 @@ package provider
 import (
 	"context"
 	"math/big"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
@@ -17,6 +18,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
+
+	"github.com/corcelink/terraform-provider-corcelink/internal/client"
 )
 
 type harness struct {
@@ -27,7 +30,9 @@ type harness struct {
 	data    map[string]*tfprotov6.Schema
 }
 
-func newHarness(t *testing.T) *harness {
+func newHarness(t *testing.T) *harness { return newHarnessKey(t, os.Getenv("CORCELINK_API_KEY")) }
+
+func newHarnessKey(t *testing.T, key string) *harness {
 	srv, err := providerserver.NewProtocol6WithError(New("e2e")())()
 	if err != nil {
 		t.Fatal(err)
@@ -39,7 +44,7 @@ func newHarness(t *testing.T) *harness {
 	}
 	h.schemas, h.data = sch.ResourceSchemas, sch.DataSourceSchemas
 	pt := sch.Provider.ValueType()
-	cfg := tftypes.NewValue(pt, map[string]tftypes.Value{"api_key": tftypes.NewValue(tftypes.String, os.Getenv("CORCELINK_API_KEY")),
+	cfg := tftypes.NewValue(pt, map[string]tftypes.Value{"api_key": tftypes.NewValue(tftypes.String, key),
 		"endpoint": tftypes.NewValue(tftypes.String, os.Getenv("CORCELINK_API_ENDPOINT"))})
 	dv, _ := tfprotov6.NewDynamicValue(pt, cfg)
 	res, err := srv.ConfigureProvider(h.ctx, &tfprotov6.ConfigureProviderRequest{Config: &dv})
@@ -339,4 +344,171 @@ func TestBoutEnBout(t *testing.T) {
 		t.Fatalf("projet encore là : %v", st)
 	}
 	t.Log("tout est détruit")
+}
+
+// importState : terraform import, puis la lecture qui suit.
+func (h *harness) importState(name, id string) tftypes.Value {
+	h.t.Helper()
+	ir, err := h.srv.ImportResourceState(h.ctx, &tfprotov6.ImportResourceStateRequest{TypeName: name, ID: id})
+	h.diags("import de "+name, err, ir.Diagnostics)
+	if len(ir.ImportedResources) != 1 {
+		h.t.Fatalf("import de %s : %d ressources", name, len(ir.ImportedResources))
+	}
+	return h.read(name, h.val(h.schemas[name], ir.ImportedResources[0].State))
+}
+
+// API 1.44.0 : zone DNS et jeux d'enregistrements, avec une clé du mode test (CORCELINK_API_KEY_TEST) : zones dans leurs
+// propres tables, aucun serveur DNS touché. Zone d'un domaine enregistré ailleurs : en attente, vérifiée par l'API (le mode
+// test l'accepte), puis enregistrements créés, changés en place, importés, détruits.
+func TestZonesDns(t *testing.T) {
+	key := os.Getenv("CORCELINK_API_KEY_TEST")
+	if key == "" {
+		t.Skip("CORCELINK_API_KEY_TEST absente")
+	}
+	h := newHarnessKey(t, key)
+	const (
+		Z = "corcelink_dns_zone"
+		R = "corcelink_dns_record"
+	)
+	null := func(name string) tftypes.Value { return tftypes.NewValue(h.schemas[name].ValueType(), nil) }
+	zoneCfg := map[string]tftypes.Value{"name": str("Rubinelle-Formation.example.")}
+	zone := h.apply(Z, null(Z), zoneCfg)
+	if gets(zone, "id") != "rubinelle-formation.example" || gets(zone, "status") != "pending_verification" || gets(zone, "verification_value") == "" || gets(zone, "origin") != "external" {
+		t.Fatalf("zone : %v", zone)
+	}
+	t.Logf("zone %s %s, preuve %s = %s", gets(zone, "id"), gets(zone, "status"), gets(zone, "verification_name"), gets(zone, "verification_value"))
+	h.planNoChange(Z, h.read(Z, zone), zoneCfg)
+	valuesType := h.schemas[R].ValueType().(tftypes.Object).AttributeTypes["values"]
+	set := func(v ...string) tftypes.Value {
+		out := make([]tftypes.Value, len(v))
+		for i := range v {
+			out[i] = str(v[i])
+		}
+		return tftypes.NewValue(valuesType, out)
+	}
+	// Zone en attente : écriture refusée, message de l'API rendu tel quel
+	h.applyError(R, map[string]tftypes.Value{"zone": get(zone, "name"), "name": str("www"), "type": str("A"), "values": set("192.0.2.10")}, "dns_zone_pending")
+	c := client.New(os.Getenv("CORCELINK_API_ENDPOINT"), key, "e2e")
+	if err := c.Do(h.ctx, http.MethodPost, "/dns/zones/rubinelle-formation.example/verify", nil, nil); err != nil {
+		t.Fatalf("vérification : %v", err)
+	}
+	zone = h.read(Z, zone)
+	if gets(zone, "status") != "active" || gets(zone, "verification_name") != "" {
+		t.Fatalf("zone vérifiée : %v", zone)
+	}
+	wwwCfg := map[string]tftypes.Value{"zone": get(zone, "name"), "name": str("WWW"), "type": str("A"), "values": set("192.0.2.10", "192.0.2.11")}
+	www := h.apply(R, null(R), wwwCfg)
+	if gets(www, "id") != "rubinelle-formation.example/www/A" || geti(www, "ttl") != 300 || gets(www, "fqdn") != "www.rubinelle-formation.example" || gets(www, "name") != "WWW" {
+		t.Fatalf("www : %v", www)
+	}
+	h.planNoChange(R, h.read(R, www), wwwCfg)
+	mxCfg := map[string]tftypes.Value{"zone": get(zone, "name"), "name": str("@"), "type": str("MX"), "ttl": tftypes.NewValue(tftypes.Number, 3600),
+		"values": set("mx.rubinelle-formation.example.", "20 MX2.rubinelle-formation.example")}
+	mx := h.apply(R, null(R), mxCfg)
+	h.planNoChange(R, h.read(R, mx), mxCfg)
+	txtCfg := map[string]tftypes.Value{"zone": get(zone, "name"), "name": str("_dmarc"), "type": str("TXT"), "values": set(`"v=DMARC1; p=none; rua=mailto:dmarc@rubinelle-formation.example"`)}
+	txt := h.apply(R, null(R), txtCfg)
+	h.planNoChange(R, h.read(R, txt), txtCfg)
+	t.Logf("jeux %s, %s, %s : aucune différence au plan après relecture (noms, points finals, priorité, guillemets)", gets(www, "id"), gets(mx, "id"), gets(txt, "id"))
+	// En place : valeurs et TTL
+	wwwCfg["values"] = set("192.0.2.12")
+	wwwCfg["ttl"] = tftypes.NewValue(tftypes.Number, 600)
+	www2 := h.apply(R, www, wwwCfg)
+	if geti(www2, "ttl") != 600 || gets(www2, "id") != gets(www, "id") {
+		t.Fatalf("www changé : %v", www2)
+	}
+	h.planNoChange(R, h.read(R, www2), wwwCfg)
+	// Un jeu qui existe déjà : création refusée avec la commande d'import, puis import
+	h.applyError(R, map[string]tftypes.Value{"zone": get(zone, "name"), "name": str("www"), "type": str("A"), "values": set("192.0.2.99")}, "terraform import <adresse> rubinelle-formation.example/www/A")
+	imp := h.importState(R, "rubinelle-formation.example/www/A")
+	if gets(imp, "zone") != "rubinelle-formation.example" || gets(imp, "name") != "www" || geti(imp, "ttl") != 600 {
+		t.Fatalf("import : %v", imp)
+	}
+	impZone := h.importState(Z, "rubinelle-formation.example")
+	if gets(impZone, "name") != "rubinelle-formation.example" || gets(impZone, "status") != "active" {
+		t.Fatalf("import de la zone : %v", impZone)
+	}
+	t.Log("import de la zone et d'un jeu : lus tels quels")
+	// Retiré hors de Terraform : disparaît de l'état à la lecture
+	if err := c.Do(h.ctx, http.MethodDelete, "/dns/zones/rubinelle-formation.example/records/_dmarc/TXT", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if st := h.read(R, txt); !st.IsNull() {
+		t.Fatalf("jeu retiré hors de Terraform encore dans l'état : %v", st)
+	}
+	h.apply(R, mx, nil)
+	h.apply(R, www2, nil)
+	if st := h.read(R, www2); !st.IsNull() {
+		t.Fatalf("www encore là : %v", st)
+	}
+	h.apply(Z, zone, nil)
+	if st := h.read(Z, zone); !st.IsNull() {
+		t.Fatalf("zone encore là : %v", st)
+	}
+	t.Log("jeux et zone détruits")
+}
+
+// API 1.44.0 : instance avec une application en un clic (Docker) : demandée à la création, état lu
+// (application_status), aucune différence au plan, changement d'application = remplacement.
+func TestInstanceApplication(t *testing.T) {
+	if os.Getenv("CORCELINK_API_KEY") == "" {
+		t.Skip("CORCELINK_API_KEY absente")
+	}
+	h := newHarness(t)
+	const (
+		P = "corcelink_cloud_project"
+		K = "corcelink_cloud_ssh_key"
+		I = "corcelink_cloud_instance"
+	)
+	null := func(name string) tftypes.Value { return tftypes.NewValue(h.schemas[name].ValueType(), nil) }
+	project := h.apply(P, null(P), map[string]tftypes.Value{"name": str("tf-apps"), "region": str("fr-lys-1")})
+	key := h.apply(K, null(K), map[string]tftypes.Value{"name": str("tf-apps"), "public_key": str("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcH tf@apps")})
+	at := h.schemas[I].ValueType().(tftypes.Object).AttributeTypes
+	appType := at["application"]
+	cfg := map[string]tftypes.Value{
+		"project_id": get(project, "id"), "name": str("tf-docker-1"), "type": str("e1-2"), "image": str("debian-13"),
+		"ssh_key_ids": tftypes.NewValue(at["ssh_key_ids"], []tftypes.Value{get(key, "id")}), "public_ipv4": str("none"),
+		"application": tftypes.NewValue(appType, map[string]tftypes.Value{"id": str("docker"), "domain": tftypes.NewValue(tftypes.String, nil)}),
+	}
+	ins := h.apply(I, null(I), cfg)
+	if gets(ins, "status") != "running" || gets(ins, "application_status") != "pending" {
+		t.Fatalf("instance avec Docker : %v", ins)
+	}
+	var app map[string]tftypes.Value
+	_ = get(ins, "application").As(&app)
+	var appID string
+	_ = app["id"].As(&appID)
+	if appID != "docker" {
+		t.Fatalf("application : %v", app)
+	}
+	t.Logf("instance %s %s, application docker %s", gets(ins, "id"), gets(ins, "status"), gets(ins, "application_status"))
+	h.planNoChange(I, h.read(I, ins), cfg)
+	// Changer d'application remplace l'instance (le plan le demande)
+	cfg2 := map[string]tftypes.Value{}
+	for k, v := range cfg {
+		cfg2[k] = v
+	}
+	cfg2["application"] = tftypes.NewValue(appType, map[string]tftypes.Value{"id": str("wordpress"), "domain": tftypes.NewValue(tftypes.String, nil)})
+	s := h.schemas[I]
+	config := h.obj(s, cfg2)
+	pr, err := h.srv.PlanResourceChange(h.ctx, &tfprotov6.PlanResourceChangeRequest{TypeName: I, PriorState: h.dv(s, ins), ProposedNewState: h.dv(s, h.proposed(s, ins, config)), Config: h.dv(s, config)})
+	h.diags("plan", err, pr.Diagnostics)
+	if len(pr.RequiresReplace) == 0 {
+		t.Fatal("changer d'application devrait remplacer l'instance")
+	}
+	// Application inconnue : refusée par l'API, rien de créé
+	bad := map[string]tftypes.Value{}
+	for k, v := range cfg {
+		bad[k] = v
+	}
+	bad["name"] = str("tf-inconnue")
+	bad["application"] = tftypes.NewValue(appType, map[string]tftypes.Value{"id": str("inconnue"), "domain": tftypes.NewValue(tftypes.String, nil)})
+	h.applyError(I, bad, "application_unavailable")
+	h.apply(I, ins, nil)
+	if st := h.read(I, ins); !st.IsNull() {
+		t.Fatalf("instance encore là : %v", st)
+	}
+	h.apply(K, key, nil)
+	h.apply(P, project, nil)
+	t.Log("instance, clé et projet détruits")
 }

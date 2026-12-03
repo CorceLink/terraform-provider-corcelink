@@ -87,6 +87,8 @@ func (p *corcelinkProvider) Resources(_ context.Context) []func() resource.Resou
 		NewVpnGatewayResource,
 		NewVpnConnectionResource,
 		NewInstanceResource,
+		NewDNSZoneResource,
+		NewDNSRecordResource,
 	}
 }
 
